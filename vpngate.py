@@ -171,7 +171,7 @@ def parse_csv(text):
     header = lines[header_idx].lstrip("#").split(",")
     data_lines = lines[header_idx + 1:]
     idx = {}
-    for col in ("hostname", "ip", "countrylong", "countryshort", "openvpn_configdata_base64"):
+    for col in ("hostname", "ip", "countrylong", "countryshort", "openvpn_configdata_base64", "score", "ping", "speed", "uptime", "numvpnsessions"):
         for i, h in enumerate(header):
             if h.strip().lstrip("*").lower() == col:
                 idx[col] = i
@@ -187,7 +187,20 @@ def parse_csv(text):
         "countrylong": idx.get("countrylong", 5),
         "countryshort": idx.get("countryshort", 6),
         "openvpn_configdata_base64": idx.get("openvpn_configdata_base64", len(header) - 1),
+        "score": idx.get("score"),
+        "ping": idx.get("ping"),
+        "speed": idx.get("speed"),
+        "uptime": idx.get("uptime"),
+        "numvpnsessions": idx.get("numvpnsessions"),
     }
+
+    def _num(fields, p):
+        if p is None or p >= len(fields):
+            return None
+        try:
+            return float(fields[p].strip())
+        except Exception:
+            return None
 
     rows = []
     for ln in data_lines:
@@ -202,6 +215,11 @@ def parse_csv(text):
             "country_long": fields[pos["countrylong"]].strip(),
             "country_short": fields[pos["countryshort"]].strip(),
             "config_b64": fields[pos["openvpn_configdata_base64"]].strip(),
+            "score": _num(fields, pos["score"]),
+            "ping": _num(fields, pos["ping"]),
+            "speed": _num(fields, pos["speed"]),
+            "uptime": _num(fields, pos["uptime"]),
+            "sessions": _num(fields, pos["numvpnsessions"]),
         })
     return rows
 
@@ -218,12 +236,27 @@ def parse_mirror_json(data):
         host = str(s.get("hostname") or s.get("host") or "").strip()
         ip = str(s.get("ip") or "").strip()
         if not host or not ip: continue
+        def _mnum(*keys):
+            for k in keys:
+                v = s.get(k)
+                if v is None or v == "":
+                    continue
+                try:
+                    return float(v)
+                except Exception:
+                    continue
+            return None
         rows.append({
             "host": host,
             "ip": ip,
             "country_long": str(s.get("countrylong") or s.get("country_long") or s.get("country") or "").strip(),
             "country_short": str(s.get("countryshort") or s.get("country_short") or "").strip(),
             "config_b64": str(s.get("openvpn_configdata_base64") or s.get("config_b64") or "").strip(),
+            "score": _mnum("score", "Score"),
+            "ping": _mnum("ping", "Ping"),
+            "speed": _mnum("speed", "Speed"),
+            "uptime": _mnum("uptime", "Uptime"),
+            "sessions": _mnum("numvpnsessions", "NumVpnSessions", "sessions"),
         })
     return rows
 
@@ -311,7 +344,9 @@ def to_sstp_nodes(rows):
         host = r["host"]
         if not host.endswith(".opengw.net"):
             host = f"{host}.opengw.net"
-        nodes.append({"host": host, "port": port, "ip": r["ip"], "country": r["country_long"], "country_code": r["country_short"]})
+        nodes.append({"host": host, "port": port, "ip": r["ip"], "country": r["country_long"], "country_code": r["country_short"],
+                      "score": r.get("score"), "ping": r.get("ping"), "speed": r.get("speed"),
+                      "uptime": r.get("uptime"), "sessions": r.get("sessions")})
     return nodes
 
 def dedupe(nodes):
@@ -394,8 +429,127 @@ def check_all(nodes, session):
     return results
 
 # ---------------------------------------------------------------------------
+# 出口声誉 (脏 IP 过滤): ip-api 批量查 proxy/hosting, 判词缓存 REP_TTL_DAYS 天
+# 原则: 声誉服务不可用时一律 fail-open (判 unknown), 绝不因新工序误杀整轮发布。
+# 硬踢 (dirty, 不进 nodes.txt): 出口国与节点国不一致 (转出口/套娃铁证)。
+# 软降 (demote): ip-api 标记 hosting (与机房分类互证), 只影响排序不踢。
+# (ip-api 的 proxy 标记对公开 VPN 全池误报, 只记录不作判定; 案底分待 API key 接入。)
+# ---------------------------------------------------------------------------
+REP_CACHE_PATH = os.environ.get("REPUTATION_CACHE", os.path.join(REPO_DIR, "reputation_cache.json"))
+REP_TTL_DAYS = _env_float("REPUTATION_TTL_DAYS", 7.0)
+IPAPI_BATCH_URL = os.environ.get("IPAPI_BATCH_URL", "http://ip-api.com/batch?fields=status,query,proxy,hosting,mobile")
+
+def _load_rep_cache():
+    try:
+        with open(REP_CACHE_PATH, "r", encoding="utf-8") as f:
+            data = json.load(f)
+        return data if isinstance(data, dict) else {}
+    except Exception:
+        return {}
+
+def _save_rep_cache(cache):
+    try:
+        with open(REP_CACHE_PATH, "w", encoding="utf-8") as f:
+            json.dump(cache, f, ensure_ascii=False)
+    except Exception as exc:
+        log("REPUTATION", f"声誉缓存写入失败 (忽略): {exc}")
+
+def _fetch_ipapi(ips):
+    """批量查询 ip-api; 返回 {ip: {proxy, hosting, mobile}}; 失败返回 {} (fail-open)。"""
+    out = {}
+    for i in range(0, len(ips), 100):
+        chunk = ips[i:i + 100]
+        try:
+            r = requests.post(IPAPI_BATCH_URL, json=chunk, timeout=30,
+                              headers={"User-Agent": "Mozilla/5.0 (gate-checker)"})
+            r.raise_for_status()
+            for item in r.json():
+                if isinstance(item, dict) and item.get("status") == "success" and item.get("query"):
+                    out[item["query"]] = {
+                        "proxy": bool(item.get("proxy")),
+                        "hosting": bool(item.get("hosting")),
+                        "mobile": bool(item.get("mobile")),
+                    }
+        except Exception as exc:
+            log("REPUTATION", f"ip-api 批量查询失败 (本批跳过, fail-open): {exc}")
+    return out
+
+def apply_reputation(results):
+    """给 success 节点标注 rep = {verdict: clean|dirty|unknown, reasons: [...]}。"""
+    cache = _load_rep_cache()
+    now = time.time()
+    ttl = REP_TTL_DAYS * 86400
+    targets = [r for r in results if r.get("success")]
+    need = []
+    seen = set()
+    for n in targets:
+        ip = (n.get("exit") or {}).get("ip") or n.get("ip")
+        if not ip or ip in seen:
+            continue
+        seen.add(ip)
+        ent = cache.get(ip)
+        if not (isinstance(ent, dict) and now - float(ent.get("ts") or 0) < ttl):
+            need.append(ip)
+    fresh = _fetch_ipapi(need) if need else {}
+    for ip, flags in fresh.items():
+        cache[ip] = {"ts": now, **flags}
+    if fresh:
+        _save_rep_cache(cache)
+    log("REPUTATION", f"声誉查询: 出口 IP {len(seen)} 个, 新查 {len(need)} 个, 命中 {len(fresh)} 个")
+
+    dirty = 0
+    for n in targets:
+        exit_info = n.get("exit") or {}
+        ip = exit_info.get("ip") or n.get("ip")
+        reasons = []
+        flags = cache.get(ip) if ip else None
+        if not (isinstance(flags, dict) and now - float(flags.get("ts") or 0) < ttl):
+            flags = None
+        # 信号 1: 出口国 != 节点国 (转出口/套娃), 用现有数据判, 不依赖外部接口
+        ec = (exit_info.get("country_code") or "").upper()
+        nc = (n.get("country_code") or "").upper()
+        if ec and nc and ec != nc:
+            reasons.append("country_mismatch")
+        # 注: ip-api 的 proxy 标记对 VPN Gate 不可用作硬踢依据 —— 全池都是公开 VPN
+        # 端点, 实测连干净的韩国住宅节点也被标 proxy (2026-12-05 冒烟测试), 会误杀全池。
+        # proxy 只记录在 rep 里供参考; 真正的案底分 (Scamalytics/AbuseIPDB) 需 API key,
+        # 以后接入时在此追加信号即可。硬踢只认信号 1 这类铁证。
+        if reasons:
+            n["rep"] = {"verdict": "dirty", "reasons": reasons}
+            dirty += 1
+            continue
+        if flags is None:
+            n["rep"] = {"verdict": "unknown", "reasons": []}
+        elif flags.get("hosting"):
+            n["rep"] = {"verdict": "clean", "reasons": ["ipapi_hosting_demote"]}
+        else:
+            n["rep"] = {"verdict": "clean", "reasons": []}
+        if flags:
+            n["rep"]["proxy"] = bool(flags.get("proxy"))
+            n["rep"]["hosting"] = bool(flags.get("hosting"))
+            n["rep"]["mobile"] = bool(flags.get("mobile"))
+    log("REPUTATION", f"声誉判定: 硬踢 dirty {dirty} 个 (不进订阅)")
+
+# ---------------------------------------------------------------------------
 # 生成数据
 # ---------------------------------------------------------------------------
+
+def _node_rank(n):
+    """统一排序: 住宅 > 干净 > 人少 (会话数低) > 带宽大 (Speed) > 握手延迟低。"""
+    res_rank = {"residential": 0, "unknown": 1, "datacenter": 2}.get(n.get("residential"), 1)
+    rep = n.get("rep") or {}
+    verdict = rep.get("verdict") or "unknown"
+    rep_rank = {"clean": 0, "unknown": 1, "dirty": 2}.get(verdict, 1)
+    if rep.get("reasons") and "ipapi_hosting_demote" in rep["reasons"]:
+        rep_rank = max(rep_rank, 1)
+    sessions = n.get("sessions")
+    sessions_key = sessions if isinstance(sessions, (int, float)) else 10 ** 9
+    speed = n.get("speed")
+    speed_key = -(speed if isinstance(speed, (int, float)) else 0)
+    latency = n.get("latency_ms")
+    latency_key = latency if isinstance(latency, (int, float)) else 10 ** 9
+    return (res_rank, rep_rank, sessions_key, speed_key, latency_key, n.get("host") or "")
+
 def build_outputs(results, raw_count, sstp_count, source, duration_s=None):
     available = [r for r in results if r.get("success")]
     countries = {}
@@ -412,20 +566,20 @@ def build_outputs(results, raw_count, sstp_count, source, duration_s=None):
         "countries": len(countries),
         "residential_est": sum(1 for n in available if n["residential"] == "residential"),
         "datacenter_est": sum(1 for n in available if n["residential"] == "datacenter"),
+        "dirty_kicked": sum(1 for n in available if (n.get("rep") or {}).get("verdict") == "dirty"),
     }
     by_country = {}
     for name, grp in countries.items():
         grp["count"] = len(grp["nodes"])
         grp["residential"] = sum(1 for n in grp["nodes"] if n["residential"] == "residential")
         grp["datacenter"] = sum(1 for n in grp["nodes"] if n["residential"] == "datacenter")
-        grp["nodes"].sort(key=lambda n: (n.get("latency_ms") is None, n.get("latency_ms") or 0, n["host"]))
+        grp["nodes"].sort(key=_node_rank)
         grp["name"] = name
         by_country[name] = grp
 
     data = {
         "generated_at": datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC"),
         "source": source,
-        "worker_host": urlparse(WORKER_CHECK_URL).netloc or "",
         "duration_s": duration_s,
         "stats": stats,
         "countries": by_country,
@@ -445,7 +599,10 @@ def build_nodes_text(data, edge_hosts):
     for cname, grp in ordered:
         code = str(grp.get("code") or "?").upper()
         zh = COUNTRY_ZH.get(code) or (code if code and code != "?" else cname)
-        nodes = sorted(grp["nodes"], key=lambda n: (0 if n.get("residential") == "residential" else 1, n.get("latency_ms") is None, n.get("latency_ms") or 0, n.get("host") or ""))
+        nodes = sorted(
+            (n for n in grp["nodes"] if (n.get("rep") or {}).get("verdict") != "dirty"),
+            key=_node_rank,
+        )
         res_nodes = [n for n in nodes if n.get("residential") == "residential"]
         dc_nodes = [n for n in nodes if n.get("residential") == "datacenter"]
         unk_nodes = [n for n in nodes if n.get("residential") not in ("residential", "datacenter")]
@@ -562,6 +719,8 @@ def main():
         f"成功率: {success_ratio:.1%} ({len(success)}/{checked})"
         + (f" (阈值 {MIN_SUCCESS_RATIO:.1%})" if MIN_SUCCESS_RATIO > 0 else " (成功率阈值未启用)"),
     )
+
+    apply_reputation(results)
 
     data = build_outputs(results, raw_count, sstp_count, source, duration_s=round(elapsed, 1))
     log("RESULT", f"可用节点: {len(success)}")
