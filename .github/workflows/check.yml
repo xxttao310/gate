@@ -1,6 +1,9 @@
 name: VPN Gate Node Check
 
 on:
+  schedule:
+    # 每 30 分钟自动检测一轮 (公共仓库 Actions 免费); 节点半衰期短, 名单必须勤换
+    - cron: "*/30 * * * *"
   workflow_dispatch:
 
 permissions:
@@ -28,13 +31,21 @@ jobs:
       - name: Install dependencies
         run: pip install -r requirements.txt
 
+      - name: Restore reputation cache
+        uses: actions/cache@v4
+        with:
+          path: reputation_cache.json
+          key: gate-reputation-${{ github.run_id }}
+          restore-keys: |
+            gate-reputation-
+
       - name: Get VPN Gate nodes + check via Cloudflare Worker + build page
         run: python vpngate.py
         env:
           # 已部署的检测 Worker (不要改动: 检测统一走这里)
           CHECK_WORKER: ${{ secrets.XXTTAO }}
           CHECK_CONCURRENCY: "32"
-          CHECK_TIMEOUT: "90"
+          CHECK_TIMEOUT: "30"
           # 成功率下限: 低于 20% 时拒绝发布, 保留上一版订阅 (近期实测 55%~61%, 只拦灾难性全灭)
           MIN_SUCCESS_RATIO: "0.2"
 
